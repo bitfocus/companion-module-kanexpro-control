@@ -4,11 +4,12 @@
 // into Companion; it is the only file that imports @companion-module/base.
 // Setting up a connection only READS the box; nothing is sent to it until a button is pressed.
 import { InstanceBase, InstanceStatus } from "@companion-module/base";
-import { Box } from "./core.js";
+import { makeBox } from "./core.js";
 import PROFILES from "./profiles.js";   // written by the generator: every model this copy carries
-import { Link } from "./link.js";
-import { actionsOf, feedbacksOf, variablesOf, presetsOf, presets2, actionValue, feedbackValue, variableText } from "./defs.js";
+import { makeLink } from "./link.js";
+import { actionsOf, feedbacksOf, variablesOf, presetsOf, presets2, sendAction, feedbackValue, variableText } from "./defs.js";
 import { brandFeedbacks, brandPresets } from "./look.js";
+import { BridgeLink, bridgeAction } from "./bridge.js";
 
 const models = () => Object.keys(PROFILES).sort();
 
@@ -25,7 +26,7 @@ export default class KanexProInstance extends InstanceBase {
     const ms = models();
     return [
       { type: "static-text", id: "info", width: 12, label: "KanexPro box",
-        value: "Pick the model, then the box's IP address. An RS-232 box: the IP address of the KanexPro control expander it is wired to, and that serial port's TCP port. A box driven through its AV-over-IP controller: the controller's IP address and the box's number in its list." },
+        value: "Pick the model, then the box's IP address. An RS-232 box: the IP address of the KanexPro control expander it is wired to, and that serial port's TCP port. A box driven through its AV-over-IP controller: the controller's IP address and the box's number in its list. A box controlled on its own address (EXT-USB2IP, EXT-AVIP4K-KVM): its own IP address only." },
       { type: "dropdown", id: "model", label: "Model", width: 6, default: ms[0] || "", choices: ms.map((m) => ({ id: m, label: m })) },
       { type: "textinput", id: "host", label: "IP address", width: 6, default: "" },   // any text: a hostname too (base 2.x deprecates Regex.IP)
       { type: "number", id: "port", label: "TCP port (0 = the model's own)", width: 4, min: 0, max: 65535, default: 0 },
@@ -52,8 +53,10 @@ export default class KanexProInstance extends InstanceBase {
     profile = PROFILES[c.model];
     if (!profile) { this.updateStatus(InstanceStatus.BadConfig, "Pick a model"); return; }
     if (!c.host) { this.updateStatus(InstanceStatus.BadConfig, "Type the box's IP address"); return; }
-    this.box = new Box(profile, c.box || null, c.role || null);
-    this.link = new Link(this.box, c.host, c.port || profile.wire.port, {
+    // a box-itself-only box (EXT-USB2IP, EXT-AVIP4K-KVM): its own address, port 80, one request per connection (BoxItself / BoxLink)
+    this.box = makeBox(profile, c.box || null, c.role || null, c.host);
+    const linkTo = (...a) => (profile.bridge ? new BridgeLink(...a) : makeLink(...a));   // a Dante bridge: its own line (bridge.js)
+    this.link = linkTo(this.box, c.host, c.port || profile.wire.port, {
       onStatus: (ok, why) => this.updateStatus(ok ? InstanceStatus.Ok : InstanceStatus.ConnectionFailure, ok ? undefined : why),
       onEvent: () => this.refresh(),
     });
@@ -71,8 +74,8 @@ export default class KanexProInstance extends InstanceBase {
       name: a.name, options: a.options,
       callback: async (ev) => {
         try {
-          const value = actionValue(a.ctl, ev.options, this.box.reading(a.ctl));
-          await this.link.set(a.ctl, value);
+          if (this.box.p.bridge) await bridgeAction(this.box, this.link, a.ctl, ev.options);
+          else await sendAction(this.box, this.link, a.ctl, ev.options);   // Up / Down: from what the box says, asked first when not known
         } catch (e) {
           this.log("error", `${a.ctl.label}: ${e.message}`);
         }
@@ -93,7 +96,7 @@ export default class KanexProInstance extends InstanceBase {
   async pollNow() {
     if (this.polling || !this.link) return;
     this.polling = true;
-    try { await this.link.poll(); } catch (e) { this.log("debug", `read: ${e.message}`); }
+    try { await this.link.pollDue(); } catch (e) { this.log("debug", `read: ${e.message}`); }
     finally { this.polling = false; }
     this.refresh();
   }

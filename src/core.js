@@ -430,6 +430,30 @@ export class Box {
     }
   }
 
+  // ---- one level the reads leave out (an output's or input's own volume / gain), asked just before a step up or down ----
+  // the box's own question for it: the set's words with get for set (r for s) and no value ("set output 2 vol 50" -> "get output 2
+  // vol"); only this form, which these boxes answer. null = no such question: it is never guessed at
+  levelAsk(ctl) {
+    const o = ctl.kind === "knob" && !ctl.key && !ctl.event ? this.ops[ctl.op] : null;
+    const m = o ? /^(set|s)( (?:output|input) \{(?:out|in)\} (?:audio )?(?:vol|gain)) \{\w+\}$/.exec(o.Cmd) : null;
+    if (!m) return null;
+    const args = Object.entries(ctl.fixed || {}).reduce((c, [k, v]) => c.split(`{${k}}`).join(String(v)), m[2]);
+    return args.includes("{") ? null : (m[1] === "s" ? "r" : "get") + args;
+  }
+  // its number out of the reply ("XLR out 2 volume: 50", "Line in volume 50", "... gain: -2.5dB"); null when it is not there.
+  // A stray E00 beside the answer is passed over; a line that names another output or input is not this level
+  levelIn(ctl, said) {
+    const lines = said.filter((l) => !/^\s*E00\b/.test(l)), fixed = ctl.fixed || {}, own = fixed.out ?? fixed.in;
+    if (this.refused(lines)) return null;
+    for (const l of lines) {
+      const of = /\b(?:in|out)\s*(?:ch)?(\d+)\s+(?:volume|gain)\b/i.exec(l);
+      if (of && own != null && Number(of[1]) !== Number(own)) continue;
+      const m = /\b(?:volume|gain):?\s*([+-]?\d+(?:\.\d+)?)\s*(?:dB)?$/i.exec(l);
+      if (m && Number(m[1]) >= ctl.min && Number(m[1]) <= ctl.max) return Number(m[1]);
+    }
+    return null;
+  }
+
   // ---- what the unit says on its own (a touch panel's touches) ----
   eventData(chunk) {
     if (!this.events.length) return [];
@@ -493,3 +517,136 @@ export class Box {
   }
 }
 
+
+/* ── a box on its own address (the Home Assistant integration's core.py BoxItself, in node) ──
+ * A box-itself-only box (EXT-USB2IP, EXT-AVIP4K-KVM): its profile is box_only, with box_itself = its web API on port 80, either
+ * the JPEG 2000 family's e.cgi events and query.cgi reads ("cgi") or a JSON body on the box's own path ("json"). Only those fixed
+ * requests are built here (link.js BoxLink sends them, one per connection). A "keep" control (EXT-AVIP4K-KVM's audio codec) is
+ * never a button: it goes back in its set as the box last read it, and nothing that carries it is sent before the first read. */
+export const CGI_ANSWER_RE = /^\s*cb\s*\(([\s\S]*)\);\s*$/;
+const DIGITS_RE = /^[0-9]+$/;
+const IPV4_RE = /^\s*(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\s*$/;
+export function ipv4(s) {
+  const m = typeof s === "string" ? IPV4_RE.exec(s) : null;
+  if (!m || m.slice(1).some((n) => +n > 255)) return null;
+  return m.slice(1).map((n) => String(+n)).join(".");
+}
+export function rawRequest(host, path, body, ctype) {
+  return `POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: ${ctype}\r\nContent-Length: ${Buffer.byteLength(body, "latin1")}\r\nConnection: close\r\n\r\n${body}`;
+}
+export const jsonBody = (verb, pairs) => "{" + [`"comhead":${JSON.stringify(verb)}`, ...pairs.map(([k, v]) => `${JSON.stringify(k)}:${v}`)].join(",") + "}";
+export function jsonReply(s) {
+  if (typeof s !== "string" || !s.includes("{") || !s.includes("}")) return null;
+  try { const j = JSON.parse(s.slice(s.indexOf("{"), s.lastIndexOf("}") + 1)); return j && typeof j === "object" && !Array.isArray(j) ? j : null; } catch { return null; }
+}
+const numText = (v) => (typeof v === "number" && Number.isInteger(v) ? String(v) : String(v));
+export class BoxItself {
+  constructor(profile, host = "") {
+    this.p = profile;
+    this.b = profile.box_itself;
+    this.host = String(host).trim();
+    this.cgi = this.b.api === "cgi";
+    this.wire = { port: this.b.port, timeout: this.b.timeout ?? 5 };
+    this.state = {};
+    this.online = null;
+    this.itself = true;
+  }
+  // the buttons: every control but a kept key (it has no setting)
+  ctls() { return this.b.ctls.filter((c) => c.kind !== "keep"); }
+  request(path, body, ctype) { return rawRequest(this.host, path, body, ctype); }
+  readOf(r) { return this.cgi ? [this.b.read_paths[r], "", "text/plain"] : [this.b.path, jsonBody(r, []), "application/json"]; }
+  takeRead(r, code, data) {
+    if (code !== 200 || !data) return false;
+    if (this.cgi) {
+      const m = CGI_ANSWER_RE.exec(data);
+      if (!m) return false;
+      const v = m[1].trim();
+      this.state[r] = v === "" || v.includes("not defined") ? null : v;
+      return true;
+    }
+    const j = jsonReply(data);
+    if (!j || j.comhead !== r) return false;
+    this.state[r] = j;
+    return true;
+  }
+  // a control's value as it goes out, or an Error: a fixed choice, a whole number in range, an address, or exactly its digits
+  val(c, value) {
+    if (c.digits) {
+      if (typeof value === "string" && DIGITS_RE.test(value) && value.length === +c.digits) return value;
+      throw new Error(`${c.label}: exactly ${c.digits} digits`);
+    }
+    if (c.ipv4) { const v = ipv4(value); if (v === null) throw new Error(`${c.label}: an IP address, four numbers 0-255`); return v; }
+    if (c.kind === "combo") { const i = c.choices.indexOf(value); if (i < 0) throw new Error(`${value}: no such choice`); return c.vals[i]; }
+    if (c.kind === "keep") {
+      if (Number.isInteger(value) && value >= c.range[0] && value <= c.range[1]) return value;
+      throw new Error(`${c.label}: ${c.range[0]} to ${c.range[1]}`);
+    }
+    if (typeof value === "boolean" || typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${c.label}: a number`);
+    const n = Math.round(value);
+    if (n < c.min || n > c.max) throw new Error(`${c.label}: ${c.min} to ${c.max}`);
+    return n;
+  }
+  // a control's value as the box last said it (the other keys of a set that sends several), checked as a send; null = not read
+  now(c) {
+    let v;
+    if (this.cgi) v = this.state[c.key];
+    else { const j = this.state[c.read]; v = j && typeof j === "object" ? j[c.key] : undefined; }
+    if (v === null || v === undefined) return null;
+    if (c.kind === "combo") return c.vals.includes(v) ? v : null;
+    try { return this.val(c, v); } catch { return null; }
+  }
+  // [path, body, content type, op] of a control's set, or an Error if that value may not go out
+  setOf(ctl, value = null) {
+    const op = this.b.ops[ctl.op];
+    const mates = Object.fromEntries(this.b.ctls.filter((c) => c.op === ctl.op).map((c) => [c.arg, c]));
+    const vals = op.Args.map((k) => {
+      const c = mates[k], v = c.name === ctl.name ? this.val(c, value) : this.now(c);
+      if (v === null || v === undefined) throw new Error(`${ctl.label}: the box has not been read yet`);
+      return [k, v];
+    });
+    if (this.cgi) return [this.b.set + op.Event + vals.map(([, v]) => String(v)).join("::") + op.Tail, "", "text/plain", op];
+    return [this.b.path, jsonBody(op.Verb, vals), "application/json", op];
+  }
+  // true: done; false: the box refused it; null: no answer to it (a reply that is not this verb's)
+  takeSet(op, code, data) {
+    if (code !== 200 || !data) return null;
+    if (this.cgi) return data.includes("e_stdout");
+    const j = jsonReply(data);
+    if (!j || j.comhead !== op.Verb) return null;
+    return j.result === 1;
+  }
+  readsAfter(op) { return [op.Read, ...(op.Also || [])]; }
+  reading(ctl) {
+    if (ctl.online) return this.online === true;
+    const r = ctl.read;
+    if (!r) return null;
+    if (this.cgi) {
+      const v = this.state[ctl.key];
+      if (v === null || v === undefined) return null;
+      if (ctl.kind === "combo") return ctl.vals.includes(v) ? ctl.choices[ctl.vals.indexOf(v)] : null;
+      for (const [k, t] of ctl.words || []) if (k === v) return t;
+      return v;
+    }
+    const j = this.state[r];
+    if (!j || typeof j !== "object") return null;
+    if (ctl.parts) {
+      const out = [];
+      for (const p of ctl.parts) {
+        if ("t" in p) { out.push(p.t); continue; }
+        if (j[p.k] === null || j[p.k] === undefined) return null;
+        const x = j[p.k], w = (p.w || []).find(([k]) => k === x);
+        out.push(w ? w[1] : numText(x));
+      }
+      return out.join("");
+    }
+    const v = j[ctl.key];
+    if (v === null || v === undefined) return null;
+    if (ctl.kind === "knob") return typeof v === "number" ? v : null;
+    if (ctl.kind === "combo") return ctl.vals.includes(v) ? ctl.choices[ctl.vals.indexOf(v)] : null;
+    return numText(v);
+  }
+}
+// the box as set up: on its own address (a box_only profile) or as before (core.py make_box)
+export function makeBox(profile, box = null, role = null, host = "") {
+  return profile.box_only ? new BoxItself(profile, host) : new Box(profile, box, role);
+}

@@ -19,6 +19,12 @@ export const stepOf = (ctl) => Math.max(1, Math.round((ctl.max - ctl.min) / 20))
 
 const choiceOpts = (ctl) => ctl.choices.map((c) => ({ id: c, label: c }));
 
+// what a toggle turns round: the box's reading, or, for a switch the box gives no reading of (the AVoIP controllers' decoder
+// mute), what was last sent and taken; with neither, null (a toggle then sends On)
+export function nowOf(box, ctl) {
+  const r = box.reading(ctl);
+  return r === null || r === undefined ? (ctl.kind === "toggle" && box.told ? box.told[ctl.name] ?? null : null) : r;
+}
 // the action's options -> what it sends: { value } for Box.command(ctl, value); Error for options it may not send
 export function actionValue(ctl, options = {}, reading = null) {
   switch (ctl.kind) {
@@ -37,7 +43,8 @@ export function actionValue(ctl, options = {}, reading = null) {
         if (!Number.isFinite(n)) throw new Error(`${ctl.label}: a number`);
         return clamp(n);
       }
-      const base = typeof reading === "number" ? reading : ctl.min;
+      if (typeof reading !== "number") throw new Error(`${ctl.label}: its level is not known, nothing sent`);   // never from the bottom of the range
+      const base = reading;
       if (options.do === "up") return clamp(base + stepOf(ctl));
       if (options.do === "down") return clamp(base - stepOf(ctl));
       throw new Error(`${ctl.label}: set, up or down`);
@@ -48,12 +55,23 @@ export function actionValue(ctl, options = {}, reading = null) {
   }
 }
 
+// what an action's options send: actionValue, and a step up or down from what the box says (link.js Levels), asked first when
+// there is no reading. set = how it is sent (the Stream Deck plugin's own way in standby)
+export async function sendAction(box, link, ctl, options, set = (c, v) => link.set(c, v)) {
+  const steps = ctl.kind === "knob" && ["up", "down"].includes(options.do);
+  const seen = steps ? box.reading(ctl) : null;
+  const value = steps && typeof seen !== "number" ? await link.step(ctl, (now) => actionValue(ctl, options, now)) : actionValue(ctl, options, nowOf(box, ctl));
+  if (ctl.kind === "knob" && !steps) link.aim(ctl, value);
+  try { await set(ctl, value); } catch (e) { if (ctl.kind === "knob") link.aim(ctl, null); throw e; }
+  return value;
+}
+
 export function actionsOf(ctls) {
   const out = {};
   for (const c of ctls) {
     if (!SENDS.includes(c.kind) || !c.op) continue;
     let options = [];
-    if (c.kind === "combo") options = [{ type: "dropdown", id: "value", label: c.label, default: c.choices[0], choices: choiceOpts(c) }];
+    if (c.kind === "combo") options = [{ type: "dropdown", id: "value", label: c.label, default: c.def ?? c.choices[0], choices: choiceOpts(c) }];
     else if (c.kind === "toggle") options = [{ type: "dropdown", id: "do", label: "Do", default: "toggle", choices: [{ id: "on", label: "On" }, { id: "off", label: "Off" }, { id: "toggle", label: "Toggle" }] }];
     else if (c.kind === "knob") options = [
       // base 2.x: the shown-when rule is an expression on a field that is never an expression itself (disableAutoExpression)
@@ -71,7 +89,7 @@ export function feedbacksOf(ctls) {
   for (const c of ctls) {
     if (!readable(c)) continue;
     if (c.kind === "combo") out[feedbackId(c)] = { type: "boolean", name: `${c.label} shows`, defaultStyle: { bgcolor: ON_BG, color: WHITE },
-      options: [{ type: "dropdown", id: "value", label: "Shows", default: c.choices[0], choices: choiceOpts(c) }], ctl: c };
+      options: [{ type: "dropdown", id: "value", label: "Shows", default: c.def ?? c.choices[0], choices: choiceOpts(c) }], ctl: c };
     else if (["toggle", "led"].includes(c.kind)) out[feedbackId(c)] = { type: "boolean", name: `${c.label} is on`, defaultStyle: { bgcolor: ON_BG, color: WHITE }, options: [], ctl: c };
   }
   return out;
